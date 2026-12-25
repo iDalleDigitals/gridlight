@@ -36,7 +36,6 @@
   <button id="add">Add grid</button>
   <strong id="name"></strong>
   <label>Image or video <input id="file" type="file" accept="image/*,video/*" style="width:130px"></label>
-  <button id="tab">Use a browser tab (YouTube…)</button>
   <div class="crop">Crop % (left, top, right, bottom)
     <div><input id="cropL" aria-label="Crop left %" title="Left"><input id="cropT" aria-label="Crop top %" title="Top"><input id="cropR" aria-label="Crop right %" title="Right"><input id="cropB" aria-label="Crop bottom %" title="Bottom"></div></div>
   <label>Columns <input id="cols" type="number" min="1" max="12"></label>
@@ -199,7 +198,6 @@ function newTexture(minFilter) {
 }
 
 function freeMedia(g) {
-  if (g.capture) { g.capture.track.stop(); g.capture.last?.close(); g.capture = null; }
   if (g.video) { g.video.pause(); g.video.removeAttribute('src'); g.video.load(); }
   if (g.url) URL.revokeObjectURL(g.url);
   if (g.tex) gl.deleteTexture(g.tex);
@@ -251,96 +249,6 @@ async function assign(g, file) {
     save(); commit();
   } catch { $('msg').textContent = 'The file could not be saved, so the projector cannot show it. Free some disk space or use a smaller file.'; }
 }
-
-// ---------- browser tab as source ----------
-// Only the editor captures. It posts frames to the viewer, one at a time: the next goes out after an ack.
-// Such a grid has media 'live:...'. A capture cannot be stored, so after a reload the tab must be picked again.
-let viewer = null;
-const isLive = g => g.media?.startsWith('live:');
-
-function showFrame(g, frame) {
-  g.tex ??= newTexture(gl.LINEAR);
-  gl.bindTexture(gl.TEXTURE_2D, g.tex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
-}
-
-function sendFrame(g) {
-  const c = g.capture;
-  if (!viewer || !c.last || c.busy || !c.fresh) return;
-  const frame = c.last.clone();
-  c.busy = true; c.fresh = false;
-  viewer.postMessage({ media: g.media, frame }, '*', [frame]);
-}
-
-async function captureTab(g) {
-  if (!navigator.mediaDevices?.getDisplayMedia || !window.MediaStreamTrackProcessor) {
-    $('msg').textContent = 'This browser cannot capture tabs. Use Chrome or Edge.';
-    return;
-  }
-  let track;
-  try {
-    const controller = new CaptureController();
-    controller.setFocusBehavior('no-focus-change'); // stay in the editor
-    const stream = await navigator.mediaDevices.getDisplayMedia({ controller, video: { displaySurface: 'browser' }, selfBrowserSurface: 'exclude', monitorTypeSurfaces: 'exclude',
-      surfaceSwitching: 'exclude' }); // else Chrome puts a "share this tab instead" bar on every tab, the projector too
-    [track] = stream.getVideoTracks();
-    // a shared screen or window gets Chrome's floating sharing bar, which can land on the projector
-    if (track.getSettings().displaySurface !== 'browser') {
-      track.stop();
-      $('msg').textContent = 'Pick a tab from the "Chrome Tab" list, not a window or the entire screen.';
-      return;
-    }
-    if (track.getCaptureHandle?.()?.handle === 'gridlight-view') { // the browser would put its sharing bar on the projector
-      track.stop();
-      $('msg').textContent = 'That is the projector window. Pick the tab with your video, such as YouTube.';
-      return;
-    }
-  } catch (e) {
-    if (e.name !== 'NotAllowedError') $('msg').textContent = `Could not capture the tab: ${e.message}`; // NotAllowed: cancelled
-    return;
-  }
-  if (!grids.includes(g)) return track.stop();
-  $('msg').textContent = '';
-  freeMedia(g);
-  g.job = crypto.randomUUID();
-  g.media = 'live:' + g.job;
-  const c = g.capture = { track, last: null, fresh: false, busy: false };
-  save(); commit();
-
-  // a track reader, unlike a <video> or animation frames, keeps going while the editor tab is in the background
-  const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
-  for (;;) {
-    const { done, value } = await reader.read().catch(() => ({ done: true }));
-    if (g.capture !== c) return value?.close(); // replaced, undone or deleted
-    if (done) break;
-    c.last?.close();
-    c.last = value; c.fresh = true;
-    showFrame(g, value);
-    sendFrame(g);
-  }
-  freeMedia(g);
-  viewer?.postMessage({ media: g.media }, '*');
-  $('msg').textContent = `Grid ${grids.indexOf(g) + 1}: the tab is no longer shared. Pick it again.`;
-}
-
-addEventListener('message', e => {
-  const { media, frame, want, ack } = e.data;
-  if (VIEW) {
-    if (e.source !== opener) return;
-    const g = grids.find(g => g.media === media);
-    if (!frame) { if (g) freeMedia(g); return; }
-    if (g) showFrame(g, frame);
-    frame.close();
-    opener.postMessage({ ack: media }, '*');
-  } else if (e.source?.opener === window) { // only a window this editor opened may see the tab
-    viewer = e.source;
-    const g = grids.find(g => g.capture && g.media === (want ?? ack));
-    if (!g) return;
-    g.capture.busy = false;
-    if (want) g.capture.fresh = true;
-    sendFrame(g);
-  }
-});
 
 // ---------- drawing ----------
 const overlay = $('overlay'), ctx = overlay.getContext('2d');
@@ -426,7 +334,7 @@ const cropInputs = ['cropL', 'cropT', 'cropR', 'cropB'];
 function select(g, pt = null) {
   sel = g; selPt = pt;
   $('name').textContent = g ? `Grid ${grids.indexOf(g) + 1}` : 'No grid yet';
-  for (const id of ['file', 'tab', ...cropInputs, 'cols', 'rows', 'del']) $(id).disabled = !g;
+  for (const id of ['file', ...cropInputs, 'cols', 'rows', 'del']) $(id).disabled = !g;
   $('file').value = '';
   if (g) {
     $('cols').value = g.cols; $('rows').value = g.rows;
@@ -528,7 +436,6 @@ for (const id of cropInputs) Object.assign($(id), {
   },
   onchange() { select(sel, selPt); commit(); }, // also shows the value actually used
 });
-$('tab').onclick = () => captureTab(sel);
 $('del').onclick = () => {
   if (!confirm(`Delete grid ${grids.indexOf(sel) + 1} and its calibration?`)) return;
   const g = sel;
@@ -570,12 +477,6 @@ stayAwake();
 // ---------- start ----------
 async function restore(g) {
   const job = g.job = crypto.randomUUID();
-  if (isLive(g)) {
-    freeMedia(g);
-    if (VIEW) opener?.postMessage({ want: g.media }, '*');
-    else $('msg').textContent = `Grid ${grids.indexOf(g) + 1} was showing a browser tab. Pick the tab again.`;
-    return;
-  }
   try {
     // files from before undo existed are stored under the grid id
     const file = (g.media && await media('readonly', 'get', g.media)) ?? await media('readonly', 'get', g.id);
@@ -624,7 +525,6 @@ grids.forEach(buildMesh);
 resize();
 if (VIEW) {
   document.title = 'GridLight projector';
-  navigator.mediaDevices?.setCaptureHandleConfig?.({ handle: 'gridlight-view', permittedOrigins: ['*'] }); // lets the editor recognise this window
   followUi();
   addEventListener('storage', e => { if (e.key === 'gridlight') { setGrids(read('gridlight', [])); followUi(); } else if (e.key === 'gridlight-ui') followUi(); });
   addEventListener('click', () => { if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(console.error); });
