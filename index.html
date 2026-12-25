@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>GridLight</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; }
+  #panel { position: fixed; left: 16px; top: 16px; width: 250px; padding: 12px; display: grid; gap: 8px;
+    background: #1c1c1c; color: #eee; border: 1px solid #555; border-radius: 6px; font: 14px system-ui; }
+  #panel button, #panel input { font: inherit; }
+  #panel label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  #panel input[type=number] { width: 60px; }
+  #panel input[type=range] { margin: 0; }
+  #panel .crop input { width: 42px; }
+  #panel p { margin: 0; color: #bbb; }
+  #msg { color: #ffb347; }
+  #msg:empty { display: none; }
+  #hint { display: none; position: fixed; inset: auto 0 10%; text-align: center; color: #fff; font: 24px system-ui; pointer-events: none; }
+  .view #panel { display: none; }
+  .view #hint { display: block; }
+  @media (display-mode: fullscreen) { .view { cursor: none; } .view #hint { display: none; } }
+  :fullscreen .view { cursor: none; } :fullscreen #hint { display: none; } /* click-to-fullscreen; the rule above covers F11 */
+</style>
+<canvas id="gl"></canvas>
+<canvas id="overlay"></canvas>
+<div id="hint">Drag this window to the projector, then click it for fullscreen</div>
+<div id="panel">
+  <button id="open">Open projector window</button>
+  <label>Grid lines on projector (H) <input id="lines" type="checkbox"></label>
+  <label>Rotate picture (degrees) <input id="degrees" type="number" min="-180" max="180" step="0.1"></label>
+  <input id="slider" type="range" min="-180" max="180" aria-label="Rotate picture">
+  <button id="undo" disabled>Undo (Ctrl+Z)</button>
+  <label>Corners reshape whole grid <input id="whole" type="checkbox"></label>
+  <button id="add">Add grid</button>
+  <strong id="name"></strong>
+  <label>Image or video <input id="file" type="file" accept="image/*,video/*" style="width:130px"></label>
+  <button id="tab">Use a browser tab (YouTube…)</button>
+  <label class="crop">Crop %
+    <span><input id="cropL" aria-label="Crop left %" title="Left"><input id="cropT" aria-label="Crop top %" title="Top"><input id="cropR" aria-label="Crop right %" title="Right"><input id="cropB" aria-label="Crop bottom %" title="Bottom"></span></label>
+  <label>Columns <input id="cols" type="number" min="1" max="12"></label>
+  <label>Rows <input id="rows" type="number" min="1" max="12"></label>
+  <button id="del">Delete grid</button>
+  <div id="msg" role="status"></div>
+  <p>Squares: corners. Dots: bend. Drag inside a grid to move it. Crop: left, top, right, bottom. Arrow keys nudge the selected point 1 projector pixel (Shift: 10).</p>
+</div>
+<script type="module">
+const $ = id => document.getElementById(id);
+const SUB = 8; // mesh subdivisions per grid cell
+// The same page is the editor and, with #view, the projector window. The editor writes to
+// localStorage and IndexedDB; the viewer follows through storage events and never writes grids.
+const VIEW = location.hash === '#view';
+document.body.classList.toggle('view', VIEW);
+const read = (key, fallback) => JSON.parse(localStorage.getItem(key)) ?? fallback;
+const write = (key, value) => localStorage.setItem(key, JSON.stringify(value));
+
+// ---------- warp maths ----------
+// A grid is 4 screen corners (perspective) plus points in the unit square (bending).
+// screen position = homography(corners) applied to the bent unit-square point.
+
+// corners: TL, TR, BR, BL as [x, y]; returns a 3x3 matrix, row-major
+function homography([[x0, y0], [x1, y1], [x2, y2], [x3, y3]]) {
+  const dx1 = x1 - x2, dx2 = x3 - x2, sx = x0 - x1 + x2 - x3;
+  const dy1 = y1 - y2, dy2 = y3 - y2, sy = y0 - y1 + y2 - y3;
+  const den = dx1 * dy2 - dx2 * dy1;
+  const g = (sx * dy2 - dx2 * sy) / den, h = (dx1 * sy - sx * dy1) / den;
+  return [x1 - x0 + g * x1, x3 - x0 + h * x3, x0, y1 - y0 + g * y1, y3 - y0 + h * y3, y0, g, h, 1];
+}
+const mul = (m, [x, y]) => [m[0]*x + m[1]*y + m[2], m[3]*x + m[4]*y + m[5], m[6]*x + m[7]*y + m[8]];
+const project = (m, p) => { const [x, y, w] = mul(m, p); return [x / w, y / w]; };
+const invert = ([a, b, c, d, e, f, g, h, i]) => // adjugate: scale does not matter for a homography
+  [e*i - f*h, c*h - b*i, b*f - c*e, f*g - d*i, a*i - c*g, c*d - a*f, d*h - e*g, b*g - a*h, a*e - b*d];
+
+// A concave or flipped quad has no valid perspective, so such drags are refused.
+const convex = c => c.every((p, i) => {
+  const q = c[(i + 1) % 4], r = c[(i + 2) % 4];
+  return (q[0] - p[0]) * (r[1] - q[1]) - (q[1] - p[1]) * (r[0] - q[0]) > 1e-5;
+});
+
+const flatPoints = (cols, rows) =>
+  Array.from({ length: (cols + 1) * (rows + 1) }, (_, k) => [k % (cols + 1) / cols, Math.floor(k / (cols + 1)) / rows]);
+
+// bent position of media coordinate (u, v), still in unit space
+function bend({ cols, rows, pts }, u, v) {
+  const i = Math.min(Math.floor(u * cols), cols - 1), j = Math.min(Math.floor(v * rows), rows - 1);
+  const s = u * cols - i, t = v * rows - j, k = j * (cols + 1) + i, n = k + cols + 1;
+  return [0, 1].map(a => (pts[k][a] * (1 - s) + pts[k + 1][a] * s) * (1 - t) + (pts[n][a] * (1 - s) + pts[n + 1][a] * s) * t);
+}
+
+// Grid coordinates (0..1 across the projector picture) to pixels: scaled, turned clockwise about the centre, centred on (cx, cy).
+function viewMatrix(w, h, scale, degrees, cx, cy) {
+  const c = Math.cos(degrees * Math.PI / 180) * scale, s = Math.sin(degrees * Math.PI / 180) * scale;
+  return [c * w, -s * h, cx - (c * w - s * h) / 2, s * w, c * h, cy - (s * w + c * h) / 2, 0, 0, 1];
+}
+
+// Moves corner c of quad to pos and carries the rest along in perspective; null if that is not possible.
+function reshape(corners, quad, c, pos) {
+  const next = quad.with(c, pos);
+  if (!convex(quad) || !convex(next)) return null;
+  const back = invert(homography(quad)), to = homography(next);
+  const moved = corners.map(p => project(to, project(back, p)));
+  return convex(moved) ? moved : null;
+}
+
+const cornerIndexes = ({ cols, rows }) => [0, cols, (cols + 1) * (rows + 1) - 1, (cols + 1) * rows];
+
+{ // self-check: runs on every load, reports in the console
+  const c = [[.1, .2], [.8, .1], [.9, .95], [.2, .7]], m = homography(c), near = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) < 1e-9;
+  [[0, 0], [1, 0], [1, 1], [0, 1]].forEach((p, i) => console.assert(near(project(m, p), c[i]), 'homography corner', i));
+  console.assert(near(project(invert(m), project(m, [.3, .6])), [.3, .6]), 'homography inverse');
+  console.assert(near(bend({ cols: 3, rows: 2, pts: flatPoints(3, 2) }, .4, .9), [.4, .9]), 'bend of a flat grid');
+  console.assert(convex(c) && !convex([c[0], c[1], [.3, .3], c[3]]) && !convex([c[1], c[0], c[3], c[2]]), 'convex');
+  console.assert(near(project(viewMatrix(1920, 1080, 1, 180, 960, 540), [0, 0]), [1920, 1080]), 'rotate 180');
+  console.assert(near(project(viewMatrix(1920, 1080, 1, 90, 960, 540), [.5, 0]), [1500, 540]), 'rotate 90');
+}
+
+// ---------- WebGL ----------
+const canvas = $('gl'), gl = canvas.getContext('webgl2');
+if (!gl) { $('msg').textContent = 'WebGL 2 is not available. Turn on hardware acceleration in the browser.'; throw new Error('no webgl2'); }
+canvas.addEventListener('webglcontextlost', e => e.preventDefault());
+canvas.addEventListener('webglcontextrestored', () => location.reload()); // everything is saved, so reload rebuilds it
+
+const program = gl.createProgram();
+for (const [type, src] of [
+  [gl.VERTEX_SHADER, `#version 300 es
+    layout(location=0) in vec3 p; layout(location=1) in vec2 uv; out vec2 t;
+    uniform mat3 view; uniform vec2 size;
+    void main() { t = uv; vec3 q = view * p; gl_Position = vec4(2.*q.x/size.x - q.z, q.z - 2.*q.y/size.y, 0, q.z); }`],
+  [gl.FRAGMENT_SHADER, `#version 300 es
+    precision highp float; in vec2 t; uniform sampler2D s; uniform vec4 crop; out vec4 c;
+    void main() { c = texture(s, crop.xy + t * crop.zw); }`],
+]) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src); gl.compileShader(sh); gl.attachShader(program, sh);
+}
+gl.linkProgram(program);
+if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+gl.useProgram(program);
+const uView = gl.getUniformLocation(program, 'view'), uSize = gl.getUniformLocation(program, 'size'), uCrop = gl.getUniformLocation(program, 'crop');
+gl.enable(gl.BLEND);
+gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+
+function buildMesh(g) {
+  const m = homography(g.corners), nx = g.cols * SUB, ny = g.rows * SUB, verts = [], idx = [];
+  for (let j = 0; j <= ny; j++) for (let i = 0; i <= nx; i++) {
+    verts.push(...mul(m, bend(g, i / nx, j / ny)), i / nx, j / ny);
+    if (i < nx && j < ny) { const k = j * (nx + 1) + i, n = k + nx + 1; idx.push(k, k + 1, n, k + 1, n + 1, n); }
+  }
+  if (!g.vao) { g.vao = gl.createVertexArray(); g.vbo = gl.createBuffer(); g.ibo = gl.createBuffer(); }
+  gl.bindVertexArray(g.vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, g.vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, g.ibo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(idx), gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 20, 12);
+  g.count = idx.length;
+}
+
+// ---------- state ----------
+let grids = read('gridlight', []); // {id, cols, rows, corners, pts, media, crop}; crop: [left, top, right, bottom] cut off, 0..1; media changes with every new file
+let sel = grids[0] || null, selPt = null, drag = null, { lines = true, whole = true, rotation = 0 } = read('gridlight-ui', {});
+let projector = read('gridlight-projector', [1920, 1080]); // viewer size in pixels
+
+const gridData = () => grids.map(({ id, cols, rows, corners, pts, media, crop }) => ({ id, cols, rows, corners, pts, media, crop }));
+const save = () => write('gridlight', gridData());
+const saveUi = () => write('gridlight-ui', { sel: sel?.id, selPt, lines, whole, rotation });
+
+// Undo: commit() after every finished action stores the state from before it.
+const snapshot = () => JSON.stringify({ grids: gridData(), rotation });
+const undoStack = [];
+let committed = snapshot();
+function commit() {
+  const now = snapshot();
+  if (now !== committed) { undoStack.push(committed); committed = now; }
+  $('undo').disabled = !undoStack.length;
+}
+
+const asPromise = req => new Promise((ok, no) => { req.onsuccess = () => ok(req.result); req.onerror = () => no(req.error); });
+const openDb = indexedDB.open('gridlight', 1);
+openDb.onupgradeneeded = () => openDb.result.createObjectStore('media');
+const dbReady = asPromise(openDb);
+dbReady.catch(() => {}); // reported where it is used
+async function media(mode, method, ...args) {
+  const tx = (await dbReady).transaction('media', mode), result = asPromise(tx.objectStore('media')[method](...args));
+  await new Promise((ok, no) => { tx.oncomplete = ok; tx.onabort = () => no(tx.error); result.catch(no); });
+  return result;
+}
+
+function newTexture(minFilter) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter);
+  return tex;
+}
+
+function freeMedia(g) {
+  if (g.capture) { g.capture.track.stop(); g.capture.last?.close(); g.capture = null; }
+  if (g.video) { g.video.pause(); g.video.removeAttribute('src'); g.video.load(); }
+  if (g.url) URL.revokeObjectURL(g.url);
+  if (g.tex) gl.deleteTexture(g.tex);
+  g.video = g.url = g.tex = null;
+}
+
+function dispose(g) {
+  freeMedia(g);
+  gl.deleteVertexArray(g.vao); gl.deleteBuffer(g.vbo); gl.deleteBuffer(g.ibo);
+}
+
+// job: the newest load started for a grid wins; returns false when this one was overtaken
+async function loadMedia(g, file, job) {
+  const url = URL.createObjectURL(file), isVideo = file.type.startsWith('video/');
+  const el = document.createElement(isVideo ? 'video' : 'img');
+  if (isVideo) Object.assign(el, { muted: true, loop: true, playsInline: true, preload: 'auto' });
+  try {
+    await new Promise((ok, no) => { el[isVideo ? 'onloadeddata' : 'onload'] = ok; el.onerror = no; el.src = url; });
+    const max = gl.getParameter(gl.MAX_TEXTURE_SIZE), w = el.videoWidth ?? el.naturalWidth, h = el.videoHeight ?? el.naturalHeight;
+    if (!w || !h || w > max || h > max) throw new Error('size');
+    if (isVideo) await el.play();
+  } catch (e) {
+    console.error(file.name, el.error?.message ?? e);
+    URL.revokeObjectURL(url);
+    throw new Error(`Cannot show "${file.name}". Try an MP4 (H.264), WebM, JPG or PNG file.`);
+  }
+  if (!grids.includes(g) || g.job !== job) { URL.revokeObjectURL(url); return false; }
+  freeMedia(g);
+  g.url = url;
+  g.video = isVideo ? el : null;
+  g.tex = newTexture(isVideo ? gl.LINEAR : gl.LINEAR_MIPMAP_LINEAR);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, el);
+  if (!isVideo) gl.generateMipmap(gl.TEXTURE_2D);
+  return true;
+}
+
+async function assign(g, file) {
+  $('msg').textContent = 'Loading…';
+  const job = g.job = crypto.randomUUID(); // also the key the file is stored under
+  try {
+    const loaded = await loadMedia(g, file, job);
+    $('msg').textContent = '';
+    if (!loaded) return;
+  } catch (e) { $('msg').textContent = e.message; return; }
+  try {
+    await media('readwrite', 'put', file, job); // the previous file stays, for undo
+    if (!grids.includes(g) || g.job !== job) return;
+    g.media = job; // tells the viewer to load it
+    save(); commit();
+  } catch { $('msg').textContent = 'The file could not be saved, so the projector cannot show it. Free some disk space or use a smaller file.'; }
+}
+
+// ---------- browser tab as source ----------
+// Only the editor captures. It posts frames to the viewer, one at a time: the next goes out after an ack.
+// Such a grid has media 'live:...'. A capture cannot be stored, so after a reload the tab must be picked again.
+let viewer = null;
+const isLive = g => g.media?.startsWith('live:');
+
+function showFrame(g, frame) {
+  g.tex ??= newTexture(gl.LINEAR);
+  gl.bindTexture(gl.TEXTURE_2D, g.tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+}
+
+function sendFrame(g) {
+  const c = g.capture;
+  if (!viewer || !c.last || c.busy || !c.fresh) return;
+  const frame = c.last.clone();
+  c.busy = true; c.fresh = false;
+  viewer.postMessage({ media: g.media, frame }, '*', [frame]);
+}
+
+async function captureTab(g) {
+  if (!navigator.mediaDevices?.getDisplayMedia || !window.MediaStreamTrackProcessor) {
+    $('msg').textContent = 'This browser cannot capture tabs. Use Chrome or Edge.';
+    return;
+  }
+  let track;
+  try {
+    const controller = new CaptureController();
+    controller.setFocusBehavior('no-focus-change'); // stay in the editor
+    const stream = await navigator.mediaDevices.getDisplayMedia({ controller, video: { displaySurface: 'browser' }, selfBrowserSurface: 'exclude', monitorTypeSurfaces: 'exclude' });
+    [track] = stream.getVideoTracks();
+    // a shared screen or window gets Chrome's floating sharing bar, which can land on the projector
+    if (track.getSettings().displaySurface !== 'browser') {
+      track.stop();
+      $('msg').textContent = 'Pick a tab from the "Chrome Tab" list, not a window or the entire screen.';
+      return;
+    }
+  } catch (e) {
+    if (e.name !== 'NotAllowedError') $('msg').textContent = `Could not capture the tab: ${e.message}`; // NotAllowed: cancelled
+    return;
+  }
+  if (!grids.includes(g)) return track.stop();
+  $('msg').textContent = '';
+  freeMedia(g);
+  g.job = crypto.randomUUID();
+  g.media = 'live:' + g.job;
+  const c = g.capture = { track, last: null, fresh: false, busy: false };
+  save(); commit();
+
+  // a track reader, unlike a <video> or animation frames, keeps going while the editor tab is in the background
+  const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
+  for (;;) {
+    const { done, value } = await reader.read().catch(() => ({ done: true }));
+    if (g.capture !== c) return value?.close(); // replaced, undone or deleted
+    if (done) break;
+    c.last?.close();
+    c.last = value; c.fresh = true;
+    showFrame(g, value);
+    sendFrame(g);
+  }
+  freeMedia(g);
+  viewer?.postMessage({ media: g.media }, '*');
+  $('msg').textContent = `Grid ${grids.indexOf(g) + 1}: the tab is no longer shared. Pick it again.`;
+}
+
+addEventListener('message', e => {
+  const { media, frame, want, ack } = e.data;
+  if (VIEW) {
+    if (e.source !== opener) return;
+    const g = grids.find(g => g.media === media);
+    if (!frame) { if (g) freeMedia(g); return; }
+    if (g) showFrame(g, frame);
+    frame.close();
+    opener.postMessage({ ack: media }, '*');
+  } else if (e.source?.opener === window) { // only a window this editor opened may see the tab
+    viewer = e.source;
+    const g = grids.find(g => g.capture && g.media === (want ?? ack));
+    if (!g) return;
+    g.capture.busy = false;
+    if (want) g.capture.fresh = true;
+    sendFrame(g);
+  }
+});
+
+// ---------- drawing ----------
+const overlay = $('overlay'), ctx = overlay.getContext('2d');
+let view; // grid coordinates to pixels in this window
+const toPx = p => project(view, p);
+
+function layout() {
+  if (VIEW) view = viewMatrix(innerWidth, innerHeight, 1, rotation, innerWidth / 2, innerHeight / 2);
+  else { // upright, right of the panel; the projector's frame is what tilts, so fit its bounding box
+    const left = 330, pad = 40, [w, h] = projector, a = rotation * Math.PI / 180, c = Math.abs(Math.cos(a)), s = Math.abs(Math.sin(a));
+    const room = innerWidth - left - pad;
+    const scale = Math.max(.01, Math.min(room / (c * w + s * h), (innerHeight - 2 * pad) / (s * w + c * h)));
+    view = viewMatrix(w, h, scale, 0, left + room / 2, innerHeight / 2);
+  }
+  gl.uniformMatrix3fv(uView, true, view);
+  gl.uniform2f(uSize, innerWidth, innerHeight);
+  drawOverlay();
+}
+
+function resize() {
+  for (const c of [canvas, overlay]) { c.width = Math.round(innerWidth * devicePixelRatio); c.height = Math.round(innerHeight * devicePixelRatio); }
+  if (VIEW) write('gridlight-projector', [innerWidth * devicePixelRatio, innerHeight * devicePixelRatio]);
+  layout();
+}
+addEventListener('resize', resize);
+
+function drawOverlay() {
+  ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+  ctx.clearRect(0, 0, innerWidth, innerHeight);
+  if (VIEW && !lines) return;
+  if (!VIEW) { // grey out everything the projector cannot reach
+    const [w, h] = projector, toGrid = invert(viewMatrix(w, h, 1, rotation, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.rect(0, 0, innerWidth, innerHeight);
+    [[0, 0], [w, 0], [w, h], [0, h]].forEach((p, i) => ctx[i ? 'lineTo' : 'moveTo'](...toPx(project(toGrid, p))));
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(60, 60, 60, .85)';
+    ctx.fill('evenodd');
+  }
+  grids.forEach((g, n) => {
+    const m = homography(g.corners), px = g.pts.map(p => toPx(project(m, p))), w = g.cols + 1;
+    ctx.strokeStyle = ctx.fillStyle = g === sel ? '#0f0' : '#888';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    px.forEach((p, k) => {
+      if (k % w < g.cols) { ctx.moveTo(...p); ctx.lineTo(...px[k + 1]); }
+      if (k + w < px.length) { ctx.moveTo(...p); ctx.lineTo(...px[k + w]); }
+    });
+    ctx.stroke();
+    ctx.font = '24px system-ui';
+    ctx.fillText(n + 1, px[0][0] + 14, px[0][1] + 32);
+    if (g !== sel) return;
+    const corners = cornerIndexes(g);
+    px.forEach(([x, y], k) => {
+      ctx.fillStyle = k === selPt ? '#f0f' : '#0f0';
+      ctx.beginPath();
+      if (corners.includes(k)) ctx.rect(x - 8, y - 8, 16, 16); else ctx.arc(x, y, 5, 0, 7);
+      ctx.fill();
+    });
+  });
+}
+
+function frame() {
+  requestAnimationFrame(frame);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clearColor(0, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  for (const g of grids) {
+    if (!g.tex) continue;
+    const [l, t, r, b] = g.crop ?? [0, 0, 0, 0];
+    gl.uniform4f(uCrop, l, t, 1 - l - r, 1 - t - b);
+    gl.bindTexture(gl.TEXTURE_2D, g.tex);
+    if (g.video?.readyState >= 2) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, g.video);
+    gl.bindVertexArray(g.vao);
+    gl.drawElements(gl.TRIANGLES, g.count, gl.UNSIGNED_INT, 0);
+  }
+}
+
+function changed(g) { buildMesh(g); drawOverlay(); save(); }
+
+const cropInputs = ['cropL', 'cropT', 'cropR', 'cropB'];
+
+function select(g, pt = null) {
+  sel = g; selPt = pt;
+  $('name').textContent = g ? `Grid ${grids.indexOf(g) + 1}` : 'No grid yet';
+  for (const id of ['file', 'tab', ...cropInputs, 'cols', 'rows', 'del']) $(id).disabled = !g;
+  $('file').value = '';
+  if (g) {
+    $('cols').value = g.cols; $('rows').value = g.rows;
+    cropInputs.forEach((id, i) => { $(id).value = +((g.crop?.[i] ?? 0) * 100).toFixed(2); });
+  }
+  drawOverlay();
+  saveUi();
+}
+
+// ---------- editing ----------
+function movePoint(g, k, pos) { // pos: 0..1 across the projector picture
+  const m = homography(g.corners), idx = cornerIndexes(g), c = idx.indexOf(k);
+  const quad = idx.map(i => project(m, g.pts[i]));
+  if (c >= 0 && whole && convex(quad)) { // a quad already bent out of shape has no perspective: move just the point
+    const corners = reshape(g.corners, quad, c, pos);
+    if (!corners) return;
+    g.corners = corners;
+  } else {
+    const p = project(invert(m), pos);
+    if (!(mul(m, p)[2] > 0.01)) return; // past the perspective horizon
+    g.pts[k] = p;
+  }
+  changed(g);
+}
+
+const mouse = e => project(invert(view), [e.clientX, e.clientY]);
+const gridAt = pos => grids.findLast(g => { // is pos inside the grid's outline?
+  const m = homography(g.corners), at = (i, j) => project(m, g.pts[j * (g.cols + 1) + i]), edge = [];
+  for (let i = 0; i < g.cols; i++) edge.push(at(i, 0));
+  for (let j = 0; j < g.rows; j++) edge.push(at(g.cols, j));
+  for (let i = g.cols; i > 0; i--) edge.push(at(i, g.rows));
+  for (let j = g.rows; j > 0; j--) edge.push(at(0, j));
+  return edge.reduce((inside, [x1, y1], i) => {
+    const [x2, y2] = edge[(i + 1) % edge.length];
+    return (y1 > pos[1]) !== (y2 > pos[1]) && pos[0] < x1 + (pos[1] - y1) / (y2 - y1) * (x2 - x1) ? !inside : inside;
+  }, false);
+});
+
+overlay.addEventListener('pointerdown', e => {
+  if (VIEW) return;
+  document.activeElement.blur();
+  const pos = mouse(e);
+  if (sel) {
+    const m = homography(sel.corners);
+    const dist = sel.pts.map(p => { const [x, y] = toPx(project(m, p)); return Math.hypot(x - e.clientX, y - e.clientY); });
+    const k = dist.indexOf(Math.min(...dist));
+    if (dist[k] < 16) { select(sel, k); drag = { k }; }
+  }
+  if (!drag) {
+    const g = gridAt(pos);
+    if (!g) return;
+    select(g);
+    drag = { from: pos, corners: g.corners };
+  }
+  overlay.setPointerCapture(e.pointerId);
+});
+overlay.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const pos = mouse(e);
+  if (drag.k !== undefined) return movePoint(sel, drag.k, pos);
+  sel.corners = drag.corners.map(([x, y]) => [x + pos[0] - drag.from[0], y + pos[1] - drag.from[1]]);
+  changed(sel);
+});
+overlay.addEventListener('lostpointercapture', () => { drag = null; commit(); });
+
+addEventListener('keydown', e => {
+  if (VIEW) return;
+  if (e.key.toLowerCase() === 'z' && (e.ctrlKey || e.metaKey) && !e.shiftKey) { e.preventDefault(); return undo(); }
+  if (e.key.toLowerCase() === 'h' && !e.ctrlKey && !e.metaKey) return $('lines').click();
+  const dir = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+  if (!dir || !sel || selPt === null || ['number', 'range'].includes(e.target.type)) return;
+  e.preventDefault();
+  const step = e.shiftKey ? 10 : 1, [x, y] = project(homography(sel.corners), sel.pts[selPt]);
+  movePoint(sel, selPt, [x + dir[0] * step / projector[0], y + dir[1] * step / projector[1]]);
+});
+
+addEventListener('keyup', e => { if (!VIEW && !drag && e.target.tagName !== 'INPUT') commit(); }); // a held arrow key is one step
+
+$('add').onclick = () => {
+  const o = grids.length % 6 * .04;
+  const g = { id: crypto.randomUUID(), cols: 4, rows: 4, pts: flatPoints(4, 4),
+    corners: [[.3 + o, .2 + o], [.6 + o, .2 + o], [.6 + o, .5 + o], [.3 + o, .5 + o]] };
+  grids.push(g); buildMesh(g); select(g); save(); commit();
+};
+$('cols').onchange = $('rows').onchange = () => {
+  const size = id => Math.min(12, Math.max(1, Math.round($(id).value) || 1)), cols = size('cols'), rows = size('rows');
+  sel.pts = flatPoints(cols, rows).map(([u, v]) => bend(sel, u, v)); // keep the current shape
+  Object.assign(sel, { cols, rows });
+  select(sel); changed(sel); commit();
+};
+$('file').onchange = e => { if (e.target.files[0]) assign(sel, e.target.files[0]); };
+for (const id of cropInputs) Object.assign($(id), {
+  type: 'number', min: 0, max: 99, step: 0.5,
+  oninput() {
+    const crop = cropInputs.map(id => Math.min(99, Math.max(0, $(id).valueAsNumber || 0)) / 100);
+    if (crop[0] + crop[2] > .99 || crop[1] + crop[3] > .99) return; // nothing left to show
+    sel.crop = crop;
+    save();
+  },
+  onchange() { select(sel, selPt); commit(); }, // also shows the value actually used
+});
+$('tab').onclick = () => captureTab(sel);
+$('del').onclick = () => {
+  if (!confirm(`Delete grid ${grids.indexOf(sel) + 1} and its calibration?`)) return;
+  const g = sel;
+  grids = grids.filter(x => x !== g);
+  dispose(g); // its file stays until the next start, for undo
+  select(grids.at(-1) || null); save(); commit();
+};
+$('lines').checked = lines;
+$('lines').onchange = e => { lines = e.target.checked; saveUi(); };
+$('whole').checked = whole;
+$('whole').onchange = e => { whole = e.target.checked; saveUi(); };
+$('undo').onclick = undo;
+$('degrees').value = $('slider').value = rotation;
+$('degrees').oninput = $('slider').oninput = e => {
+  if (Number.isNaN(e.target.valueAsNumber)) return; // half-typed, such as "-"
+  rotation = Math.min(180, Math.max(-180, e.target.valueAsNumber));
+  $(e.target.id === 'slider' ? 'degrees' : 'slider').value = rotation;
+  layout(); saveUi();
+};
+$('degrees').onchange = $('slider').onchange = () => { $('degrees').value = rotation; commit(); };
+$('open').onclick = () => {
+  if (!open(location.href.split('#')[0] + '#view', 'gridlight-view', 'popup,width=960,height=540'))
+    $('msg').textContent = 'The browser blocked the projector window. Allow pop-ups for this page and try again.';
+};
+
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => {
+  e.preventDefault();
+  if (VIEW) return;
+  const g = gridAt(mouse(e)), file = e.dataTransfer.files[0];
+  if (g && file) { select(g); assign(g, file); }
+});
+
+// keep the display awake; the lock is dropped whenever the page is hidden
+const stayAwake = () => { if (!document.hidden) navigator.wakeLock?.request('screen').catch(() => {}); };
+document.addEventListener('visibilitychange', stayAwake);
+stayAwake();
+
+// ---------- start ----------
+async function restore(g) {
+  const job = g.job = crypto.randomUUID();
+  if (isLive(g)) {
+    freeMedia(g);
+    if (VIEW) opener?.postMessage({ want: g.media }, '*');
+    else $('msg').textContent = `Grid ${grids.indexOf(g) + 1} was showing a browser tab. Pick the tab again.`;
+    return;
+  }
+  try {
+    // files from before undo existed are stored under the grid id
+    const file = (g.media && await media('readonly', 'get', g.media)) ?? await media('readonly', 'get', g.id);
+    if (file) await loadMedia(g, file, job); else if (g.job === job) freeMedia(g);
+  } catch (e) { $('msg').textContent = e.message; }
+}
+
+function setGrids(list) {
+  const old = grids, reload = [];
+  grids = list.map(data => {
+    const found = old.find(o => o.id === data.id), g = found ?? {};
+    if (!found || g.media !== data.media) reload.push(g);
+    Object.assign(g, { media: undefined, crop: undefined }, data);
+    buildMesh(g);
+    return g;
+  });
+  for (const g of old) if (!grids.includes(g)) dispose(g);
+  reload.forEach(restore);
+}
+
+function undo() {
+  if (drag) return;
+  commit(); // a change still in progress counts as a step
+  if (!undoStack.length) return;
+  committed = undoStack.pop();
+  const state = JSON.parse(committed), id = sel?.id;
+  setGrids(state.grids);
+  rotation = $('degrees').value = $('slider').value = state.rotation;
+  select(grids.find(g => g.id === id) ?? grids.at(-1) ?? null);
+  layout(); save(); commit();
+}
+
+// Undo history ends with the page, so files only it needed can go at the next start.
+async function dropUnusedMedia() {
+  const keys = await media('readonly', 'getAllKeys');
+  const used = grids.map(g => keys.includes(g.media) ? g.media : g.id);
+  for (const key of keys) if (!used.includes(key)) await media('readwrite', 'delete', key);
+}
+
+function followUi() {
+  const ui = read('gridlight-ui', {});
+  sel = grids.find(g => g.id === ui.sel); selPt = ui.selPt; lines = ui.lines ?? true; rotation = ui.rotation ?? 0;
+  layout();
+}
+grids.forEach(buildMesh);
+resize();
+if (VIEW) {
+  document.title = 'GridLight projector';
+  followUi();
+  addEventListener('storage', e => { if (e.key === 'gridlight') { setGrids(read('gridlight', [])); followUi(); } else if (e.key === 'gridlight-ui') followUi(); });
+  addEventListener('click', () => { if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(console.error); });
+} else {
+  select(sel);
+  dropUnusedMedia().catch(console.error);
+  addEventListener('storage', e => { if (e.key === 'gridlight-projector') { projector = read(e.key, projector); resize(); } });
+}
+frame();
+grids.forEach(restore);
+</script>
+</html>
