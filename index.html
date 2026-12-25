@@ -11,7 +11,9 @@
   #panel label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   #panel input[type=number] { width: 60px; }
   #panel input[type=range] { margin: 0; }
-  #panel .crop input { width: 42px; }
+  #panel .crop { display: grid; gap: 4px; }
+  #panel .crop div { display: flex; gap: 4px; }
+  #panel .crop input { width: 0; flex: 1; }
   #panel p { margin: 0; color: #bbb; }
   #msg { color: #ffb347; }
   #msg:empty { display: none; }
@@ -35,13 +37,13 @@
   <strong id="name"></strong>
   <label>Image or video <input id="file" type="file" accept="image/*,video/*" style="width:130px"></label>
   <button id="tab">Use a browser tab (YouTube…)</button>
-  <label class="crop">Crop %
-    <span><input id="cropL" aria-label="Crop left %" title="Left"><input id="cropT" aria-label="Crop top %" title="Top"><input id="cropR" aria-label="Crop right %" title="Right"><input id="cropB" aria-label="Crop bottom %" title="Bottom"></span></label>
+  <div class="crop">Crop % (left, top, right, bottom)
+    <div><input id="cropL" aria-label="Crop left %" title="Left"><input id="cropT" aria-label="Crop top %" title="Top"><input id="cropR" aria-label="Crop right %" title="Right"><input id="cropB" aria-label="Crop bottom %" title="Bottom"></div></div>
   <label>Columns <input id="cols" type="number" min="1" max="12"></label>
   <label>Rows <input id="rows" type="number" min="1" max="12"></label>
   <button id="del">Delete grid</button>
   <div id="msg" role="status"></div>
-  <p>Squares: corners. Dots: bend. Drag inside a grid to move it. Crop: left, top, right, bottom. Arrow keys nudge the selected point 1 projector pixel (Shift: 10).</p>
+  <p>Squares: corners. Dots: bend. Drag inside a grid to move it. Arrow keys nudge the selected point 1 projector pixel (Shift: 10).</p>
 </div>
 <script type="module">
 const $ = id => document.getElementById(id);
