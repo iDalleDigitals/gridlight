@@ -281,12 +281,18 @@ async function captureTab(g) {
   try {
     const controller = new CaptureController();
     controller.setFocusBehavior('no-focus-change'); // stay in the editor
-    const stream = await navigator.mediaDevices.getDisplayMedia({ controller, video: { displaySurface: 'browser' }, selfBrowserSurface: 'exclude', monitorTypeSurfaces: 'exclude' });
+    const stream = await navigator.mediaDevices.getDisplayMedia({ controller, video: { displaySurface: 'browser' }, selfBrowserSurface: 'exclude', monitorTypeSurfaces: 'exclude',
+      surfaceSwitching: 'exclude' }); // else Chrome puts a "share this tab instead" bar on every tab, the projector too
     [track] = stream.getVideoTracks();
     // a shared screen or window gets Chrome's floating sharing bar, which can land on the projector
     if (track.getSettings().displaySurface !== 'browser') {
       track.stop();
       $('msg').textContent = 'Pick a tab from the "Chrome Tab" list, not a window or the entire screen.';
+      return;
+    }
+    if (track.getCaptureHandle?.()?.handle === 'gridlight-view') { // the browser would put its sharing bar on the projector
+      track.stop();
+      $('msg').textContent = 'That is the projector window. Pick the tab with your video, such as YouTube.';
       return;
     }
   } catch (e) {
@@ -618,6 +624,7 @@ grids.forEach(buildMesh);
 resize();
 if (VIEW) {
   document.title = 'GridLight projector';
+  navigator.mediaDevices?.setCaptureHandleConfig?.({ handle: 'gridlight-view', permittedOrigins: ['*'] }); // lets the editor recognise this window
   followUi();
   addEventListener('storage', e => { if (e.key === 'gridlight') { setGrids(read('gridlight', [])); followUi(); } else if (e.key === 'gridlight-ui') followUi(); });
   addEventListener('click', () => { if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(console.error); });
