@@ -50,10 +50,32 @@ const $ = id => document.getElementById(id);
 const SUB = 8; // mesh subdivisions per grid cell
 // The same page is the editor and, with #view, the projector window. The editor writes to
 // localStorage and IndexedDB; the viewer follows through storage events and never writes grids.
-const VIEW = location.hash === '#view';
+// With #relay=<token> (links printed by relay.js), changes also go through the relay, so the
+// projector can run in another browser (Edge), away from Chrome's tab-sharing bar.
+const params = new URLSearchParams(location.hash.slice(1));
+const VIEW = params.has('view');
+const TOKEN = params.get('relay');
+const relayUrl = TOKEN && ((path, query = '') => `http://127.0.0.1:${Number(params.get('port')) || 7777}${path}?token=${encodeURIComponent(TOKEN)}${query}`);
 document.body.classList.toggle('view', VIEW);
+// a projector in another browser has an old copy at most: start empty, the relay sends the rest
+if (VIEW && TOKEN) ['gridlight', 'gridlight-ui'].forEach(k => localStorage.removeItem(k));
 const read = (key, fallback) => JSON.parse(localStorage.getItem(key)) ?? fallback;
-const write = (key, value) => localStorage.setItem(key, JSON.stringify(value));
+const write = (key, value) => { const text = JSON.stringify(value); localStorage.setItem(key, text); publish(key, text); };
+
+// one request per key at a time, always the newest value, so a fast drag cannot arrive out of order
+const outbox = new Map(), sending = new Set();
+async function publish(key, text) {
+  if (!relayUrl || text == null) return; // null: never saved yet
+  outbox.set(key, text);
+  if (sending.has(key)) return;
+  sending.add(key);
+  while (outbox.has(key)) {
+    const body = outbox.get(key);
+    outbox.delete(key);
+    await fetch(relayUrl('/state/' + key), { method: 'POST', body }).catch(() => {}); // reconnecting republishes
+  }
+  sending.delete(key);
+}
 
 // ---------- warp maths ----------
 // A grid is 4 screen corners (perspective) plus points in the unit square (bending).
@@ -246,6 +268,7 @@ async function assign(g, file) {
   } catch (e) { $('msg').textContent = e.message; return; }
   try {
     await media('readwrite', 'put', file, job); // the previous file stays, for undo
+    await upload(job, file);
     if (!grids.includes(g) || g.job !== job) return;
     g.media = job; // tells the viewer to load it
     save(); commit();
@@ -270,6 +293,46 @@ function sendFrame(g) {
   const frame = c.last.clone();
   c.busy = true; c.fresh = false;
   viewer.postMessage({ media: g.media, frame }, '*', [frame]);
+}
+
+// Through the relay, frames go as JPEG: one in flight at a time, the newest frame next.
+async function relayFrame(g) {
+  const c = g.capture;
+  if (!relayUrl || c.posting || !c.fresh2) return;
+  c.posting = true; c.fresh2 = false;
+  const { displayWidth: w, displayHeight: h } = c.last;
+  if (c.canvas?.width !== w || c.canvas?.height !== h) c.canvas = new OffscreenCanvas(w, h);
+  c.canvas.getContext('2d').drawImage(c.last, 0, 0); // now, before the frame is replaced and closed
+  try {
+    const body = await c.canvas.convertToBlob({ type: 'image/jpeg', quality: 0.9 });
+    if (g.capture === c) await fetch(relayUrl('/frame/' + g.media), { method: 'POST', body });
+  } catch {} // the relay is down: frames resume once it is back
+  c.posting = false;
+  if (g.capture === c) relayFrame(g);
+}
+
+async function pullFrames(g, job) { // projector side of relayFrame
+  let version = 0;
+  while (g.job === job && grids.includes(g)) {
+    try {
+      const r = await fetch(relayUrl('/frame/' + g.media, '&after=' + version));
+      if (r.status === 204) continue; // nothing new: ask again
+      if (!r.ok) throw new Error(r.status);
+      version = Number(r.headers.get('X-Version'));
+      const blob = await r.blob();
+      if (g.job !== job) return;
+      if (!blob.size) { freeMedia(g); continue; } // the tab is no longer shared
+      const bitmap = await createImageBitmap(blob);
+      if (g.job === job) showFrame(g, bitmap);
+      bitmap.close();
+    } catch { await new Promise(r => setTimeout(r, 1000)); }
+  }
+}
+
+async function upload(key, file) {
+  if (!relayUrl) return;
+  await fetch(relayUrl('/media/' + key), { method: 'PUT', body: file, headers: { 'Content-Type': file.type || 'application/octet-stream' } })
+    .catch(() => { $('msg').textContent = 'The relay did not get the file, so Edge cannot show it. Is relay.js still running?'; });
 }
 
 async function captureTab(g) {
@@ -314,12 +377,14 @@ async function captureTab(g) {
     if (g.capture !== c) return value?.close(); // replaced, undone or deleted
     if (done) break;
     c.last?.close();
-    c.last = value; c.fresh = true;
+    c.last = value; c.fresh = c.fresh2 = true;
     showFrame(g, value);
     sendFrame(g);
+    relayFrame(g);
   }
   freeMedia(g);
   viewer?.postMessage({ media: g.media }, '*');
+  if (relayUrl) fetch(relayUrl('/frame/' + g.media), { method: 'POST', body: '' }).catch(() => {});
   $('msg').textContent = `Grid ${grids.indexOf(g) + 1}: the tab is no longer shared. Pick it again.`;
 }
 
@@ -572,15 +637,25 @@ async function restore(g) {
   const job = g.job = crypto.randomUUID();
   if (isLive(g)) {
     freeMedia(g);
-    if (VIEW) opener?.postMessage({ want: g.media }, '*');
+    if (VIEW && relayUrl) pullFrames(g, job);
+    else if (VIEW) opener?.postMessage({ want: g.media }, '*');
     else $('msg').textContent = `Grid ${grids.indexOf(g) + 1} was showing a browser tab. Pick the tab again.`;
     return;
   }
   try {
     // files from before undo existed are stored under the grid id
-    const file = (g.media && await media('readonly', 'get', g.media)) ?? await media('readonly', 'get', g.id);
+    const file = VIEW && relayUrl ? await fetchMedia(g.media) ?? await fetchMedia(g.id)
+      : (g.media && await media('readonly', 'get', g.media)) ?? await media('readonly', 'get', g.id);
     if (file) await loadMedia(g, file, job); else if (g.job === job) freeMedia(g);
   } catch (e) { $('msg').textContent = e.message; }
+}
+
+async function fetchMedia(key) {
+  if (!key) return null;
+  const r = await fetch(relayUrl('/media/' + key));
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error('The relay did not send the media file.');
+  return new File([await r.blob()], key, { type: r.headers.get('Content-Type') });
 }
 
 function setGrids(list) {
@@ -620,18 +695,57 @@ function followUi() {
   sel = grids.find(g => g.id === ui.sel); selPt = ui.selPt; lines = ui.lines ?? true; rotation = ui.rotation ?? 0;
   layout();
 }
+// what each side takes from the other: from localStorage events, or from the relay
+const theirs = VIEW ? ['gridlight', 'gridlight-ui'] : ['gridlight-projector'];
+function onStored(key) {
+  if (key === 'gridlight') { setGrids(read('gridlight', [])); followUi(); }
+  else if (key === 'gridlight-ui') followUi();
+  else if (key === 'gridlight-projector') { projector = read(key, projector); resize(); }
+}
+addEventListener('storage', e => { if (theirs.includes(e.key)) onStored(e.key); });
+
+function connectRelay() {
+  const down = 'Cannot reach the relay. Start it with: node relay.js';
+  const events = new EventSource(relayUrl('/events'));
+  events.onmessage = e => {
+    const { key, value } = JSON.parse(e.data);
+    if (!theirs.includes(key) || !value || localStorage.getItem(key) === value) return;
+    localStorage.setItem(key, value);
+    onStored(key);
+  };
+  events.onerror = () => {
+    $(VIEW ? 'hint' : 'msg').textContent = down;
+    if (events.readyState === EventSource.CLOSED) setTimeout(connectRelay, 2000); // the browser gave up: try again
+  };
+  events.onopen = async () => { // also after the relay restarts: it starts empty
+    if ($('msg').textContent === down) $('msg').textContent = '';
+    if (VIEW) {
+      $('hint').textContent = 'Drag this window to the projector, then click it for fullscreen';
+      return publish('gridlight-projector', localStorage.getItem('gridlight-projector'));
+    }
+    for (const g of grids) { // files first, so the projector finds them when the setup arrives
+      if (isLive(g)) continue;
+      const key = g.media && await media('readonly', 'get', g.media) ? g.media : g.id;
+      const file = await media('readonly', 'get', key);
+      if (file) await upload(key, file);
+    }
+    publish('gridlight', localStorage.getItem('gridlight'));
+    publish('gridlight-ui', localStorage.getItem('gridlight-ui'));
+  };
+}
+
 grids.forEach(buildMesh);
 resize();
+if (relayUrl) connectRelay();
 if (VIEW) {
   document.title = 'GridLight projector';
   navigator.mediaDevices?.setCaptureHandleConfig?.({ handle: 'gridlight-view', permittedOrigins: ['*'] }); // lets the editor recognise this window
   followUi();
-  addEventListener('storage', e => { if (e.key === 'gridlight') { setGrids(read('gridlight', [])); followUi(); } else if (e.key === 'gridlight-ui') followUi(); });
   addEventListener('click', () => { if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(console.error); });
 } else {
   select(sel);
   dropUnusedMedia().catch(console.error);
-  addEventListener('storage', e => { if (e.key === 'gridlight-projector') { projector = read(e.key, projector); resize(); } });
+  $('open').hidden = !!relayUrl; // the relay started the projector in Edge
 }
 frame();
 grids.forEach(restore);

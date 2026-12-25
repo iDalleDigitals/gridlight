@@ -69,7 +69,22 @@ Everything is saved in the browser and comes back when you reopen the page. Clea
 
 Keep the editor and the YouTube tab open while projecting. Sound plays from the YouTube tab. After a reload or restart, pick the tab again. The browser shows a "sharing this tab" bar on the PC; a page cannot hide it, and it is not part of the projected picture.
 
+To keep that bar off the projector, run the projector in Edge: see the next section.
+
 For your own YouTube videos, downloading the MP4 from YouTube Studio and adding it as a file gives the best quality, with no ads.
+
+## Projector in Edge (no sharing bar on the wall)
+
+While a tab is shared, Chrome shows its "sharing this tab" bar on every Chrome tab and window, the projector window too, even in fullscreen. A web page cannot hide it. The fix is to run the projector in another browser, Edge, with a small relay passing everything from the editor in Chrome to Edge.
+
+1. Install [Node.js](https://nodejs.org) if you do not have it.
+2. Double-click `start-relay.cmd` (or run `node relay.js`). It opens the editor in Chrome and the projector in Edge, and prints both links.
+3. Drag the Edge window onto the projector and click it once for fullscreen.
+4. Keep the relay window open while projecting.
+
+Your setup is the same as when you open `index.html` directly. If the relay stops, the editor says so; start it again and everything reconnects. Shared tabs reach Edge as JPEG frames, so they are slightly softer than in Chrome.
+
+The relay only listens on this computer, and every request needs a random token, kept in `.relay-token` and included in the links it prints. If the port is taken, set another one: `set GRIDLIGHT_PORT=7778` before starting.
 
 ## Lining up a grid
 
@@ -81,7 +96,7 @@ For your own YouTube videos, downloading the MP4 from YouTube Studio and adding 
 
 ## How it works
 
-Each grid is a perspective transform (its four corners) combined with a bendable mesh, drawn with WebGL. The editor stores the layout in `localStorage` and the media files in IndexedDB; the projector window follows through storage events. A shared tab is read by the editor and its frames are passed to the projector window with `postMessage`.
+Each grid is a perspective transform (its four corners) combined with a bendable mesh, drawn with WebGL. The editor stores the layout in `localStorage` and the media files in IndexedDB; the projector window follows through storage events. A shared tab is read by the editor and its frames are passed to the projector window with `postMessage`. With the relay (`relay.js`, Node built-ins only), the setup, media files and tab frames go over HTTP to the projector in Edge instead.
 
 Maths self-checks run on every page load and report in the browser console.
 
